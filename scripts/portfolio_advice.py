@@ -557,6 +557,111 @@ def evaluate_sell_advice(cost_diff_pct: float, blend_pct: float | None, window_l
     return []
 
 
+def build_invalidation(operations: list, blend_pct: float | None, fair_value: float | None,
+                       price: float | None, quality: dict | None, window_label: str,
+                       val: dict | None) -> list[str]:
+    """这条建议在什么情况下会作废。
+
+    为什么要有：一条「暂缓补仓 因为溢价 6.2%」的建议，如果不说明边界，
+    读的人只能"相信"或"不信"。给阈值它就变成可以验证的判断 ——
+    价格跌到多少这个结论就反转、分位升破多少补仓闸门就关、
+    什么评级变化会让额度减半。
+
+    这是塔勒布讲的「知道模型在什么情况下失效」，不是免责声明：
+    每条都必须带具体数字和方向，写不出数字的就不输出。
+
+    原则：最多 3 条，宁缺毋滥。凑数的话术比没有更糟。
+    """
+    if not operations:
+        return []
+    main_action = operations[0].get("action", "")
+    out: list[str] = []
+
+    def pct_now() -> str:
+        return f"{blend_pct:.0f}%" if blend_pct is not None else "—"
+
+    # ── 补仓类：分位闸门 + 合理估值 + 质量额度 ──
+    if "补仓" in main_action and not any(k in main_action for k in ("不建议", "暂缓", "已用完", "间隔未到")):
+        if blend_pct is not None:
+            out.append(f"分位升破 50%（现 {pct_now()}）→ 补仓闸门关闭")
+        if fair_value and price:
+            if price < fair_value:
+                room = (fair_value / price - 1) * 100
+                out.append(f"现价上破合理估值 {fair_value:.2f}（还需涨 {room:+.1f}%）→ 转为暂缓")
+            else:
+                out.append(f"现价已高于合理估值 {fair_value:.2f} → 本条成立依赖质量/股息，不靠估值")
+        if quality and quality.get("grade") in ("good", "fair"):
+            out.append("质量评级降为 poor（护城河/跑赢资金成本年数/股东回报两项恶化）→ 额度减半")
+
+    # ── 暂缓补仓：跌到多少才算可谈 ──
+    elif "暂缓补仓" in main_action:
+        if fair_value and price:
+            need = (price / fair_value - 1) * 100
+            out.append(f"现价回落至合理估值 {fair_value:.2f} 以内（约需跌 {need:.1f}%）→ 重新评估")
+        if blend_pct is not None:
+            out.append(f"分位跌破 30%（现 {pct_now()}）→ 便宜到值得重新谈")
+
+    # ── 卖出类：必须按分位区间写阈值，两种止盈的依据完全不同 ──
+    #   分位 ≥70：R1/R2 估值驱动卖出 —— 失效条件就是分位回落
+    #   分位 50-70：仓位再平衡（现价超过历史中位数）—— 失效条件有两个：
+    #              分位跌破 50，或者价格回到中位数以下
+    # 原来统一写「分位回落至 70% 以下」，对分位 54% 的美的就成了废话
+    #（它本来就在 70% 以下，条件早就满足了还说什么回落）。
+    elif any(k in main_action for k in ("止盈", "减仓", "卖")):
+        if blend_pct is not None:
+            if blend_pct >= 70:
+                out.append(f"分位回落至 70% 以下（现 {pct_now()}）→ 卖出依据消失")
+            elif blend_pct >= 50:
+                out.append(f"分位跌破 50%（现 {pct_now()}）→ 本次减仓依据不成立")
+                if fair_value and price and price > fair_value:
+                    back = (1 - fair_value / price) * 100
+                    out.append(f"现价回落至合理估值 {fair_value:.2f} 以内（约需跌 {back:.1f}%）→ 无需再减")
+        out.append("质量评级升为 good（ROIC 回升 / 护城河加宽）→ 可改为持有收息")
+
+    # ── 估值历史低位（未走到补仓分支，如质量不合格被拦下的）──
+    elif "估值历史低位" in main_action or "估值偏低" in main_action:
+        if blend_pct is not None:
+            out.append(f"分位升破 20%（现 {pct_now()}）→ 不再算历史低位")
+        if fair_value and price:
+            room = (fair_value / price - 1) * 100
+            if room > 0:
+                out.append(f"现价涨至合理估值 {fair_value:.2f}（约需涨 {room:+.1f}%）→ 安全边际消失")
+
+    # ── 投机仓纪律：不靠估值，靠纪律和仓位上限 ──
+    elif "投机仓纪律" in main_action:
+        out.append("仓位占比超过预设上限 → 减回上限，不论盈亏")
+        if blend_pct is not None:
+            out.append(f"分位升破 50%（现 {pct_now()}）→ 投机仓失去「便宜」这个持有理由")
+
+    # ── 数据缺失：什么时候才有判断依据 ──
+    elif "数据缺失" in main_action:
+        hy = (val or {}).get("history_years")
+        if hy:
+            months = max(0, round((1.0 - float(hy)) * 12))
+            out.append(f"上市满 1 年（现 {float(hy):.1f} 年，约 {months} 个月后）→ 可算分位")
+        else:
+            out.append("上市满 1 年且样本覆盖足够 → 可算分位")
+        out.append("财报更新且 PE 转正 → 恢复估值判断")
+
+    # ── 持有类：什么信号会推翻「继续持有」──
+    elif "持有" in main_action or "收息" in main_action:
+        if blend_pct is not None:
+            out.append(f"分位跌破 20%（现 {pct_now()}）→ 转为加仓信号")
+            out.append(f"分位升破 80%（现 {pct_now()}）→ 转为减持信号")
+
+    # ── 基本面止损：什么情况下撤销预警 ──
+    if "基本面止损" in main_action:
+        out.append("下季财报盈利回升、估值分位回落 → 撤销止损预警")
+
+    # 去重保序，最多 3 条
+    seen, final = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            final.append(x)
+    return final[:3]
+
+
 def analyze_position(pos: dict, quote: dict, val: dict | None = None) -> dict:
     """对单只持仓生成操作建议"""
     # 适配两种字段格式
@@ -1082,6 +1187,11 @@ def analyze_position(pos: dict, quote: dict, val: dict | None = None) -> dict:
             "priority": "info",
         })
 
+    # 失效条件：每条建议在什么阈值下会反转（详见 build_invalidation）
+    invalidation = build_invalidation(
+        operations, blend_pct, fair_value, current_price, quality, window_label, val
+    )
+
     return {
         "stockCode": code,
         "stockName": name,
@@ -1117,6 +1227,8 @@ def analyze_position(pos: dict, quote: dict, val: dict | None = None) -> dict:
         "gridStep": grid_step,
         "gridLevels": grid_levels,
         "operations": operations,
+        # 建议失效条件（带具体阈值，用于回答"什么时候这个判断会错"）
+        "invalidation": invalidation,
         "adviceSummary": {
             "costAdvice": cost_advice,
             "dividendAdvice": div_advice,

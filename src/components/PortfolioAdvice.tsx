@@ -66,6 +66,8 @@ interface StockAdvice {
   gridLevels: Array<{ type: "buy" | "sell"; price: number; drop_pct?: number; rise_pct?: number; label: string }>;
   operations: AdviceItem[];
   quality?: QualityInfo | null;
+  /** 建议失效条件：这些阈值任一成立，上面的判断就要重做 */
+  invalidation?: string[];
   adviceSummary: {
     costAdvice: AdviceItem[];
     dividendAdvice: AdviceItem[];
@@ -295,6 +297,19 @@ export default function PortfolioAdvice({ stockDataMap }: PortfolioAdviceProps) 
                                   补仓建议会降级并减半，估值贵时优先减仓
                                 </div>
                               )}
+                            </div>
+                          )}
+                          {item.invalidation && item.invalidation.length > 0 && (
+                            <div style={{ marginBottom: 8 }}>
+                              <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>🔍 失效条件</Text>
+                              <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>
+                                以下任一条成立，上面的建议就要重新判断（不是免责声明，是阈值）
+                              </div>
+                              {item.invalidation.map((x, i) => (
+                                <div key={i} style={{ fontSize: 12, color: "#7c3aed", marginTop: 2 }}>
+                                  • {x}
+                                </div>
+                              ))}
                             </div>
                           )}
                           {item.adviceSummary.costAdvice.length > 0 && (
