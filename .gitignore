@@ -22,6 +22,8 @@ cache/
 /build
 /out/
 data/*.json
+data/*.bak
+data/*.json.bak
 data/portfolio.json
 next-env.d.ts
 npm-debug.log*

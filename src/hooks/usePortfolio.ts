@@ -51,22 +51,82 @@ function genId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 }
 
-// ─── 服务端回灌（P0-2：防 localStorage 丢失）──────────────────
-// localStorage 为空（首次访问/清缓存/换浏览器）时，从服务端
-// portfolio.json 恢复持仓+分红记录。非空则不动（本地永远是真源）。
+// ─── 服务端双向同步 ───────────────────────────────────────────
+// 原来只有单向回灌：localStorage 为空时才从服务端拉，本地改动从不推回去。
+// 结果是浏览器清缓存/换设备后靠服务端救回来，但服务端那份永远停在
+// 「最后一次本地为空」的时刻 —— 用户改了半年持仓，服务端还是旧数据。
+//
+// 现在：
+//   读 → 本地空 → 采用服务端；服务端 mtime 比本地记录的新 → 也采用服务端
+//        （银河证券同步脚本会直接写 portfolio.json，不比较就会被本地旧数据覆盖）
+//   写 → 防抖 800ms 推送服务端，成功后记下当时的 updatedAt 作为「已同步版本」
 
-async function restoreFromServer(setPositions: (p: Position[]) => void): Promise<void> {
+const SYNCED_AT_KEY = "ts-stock-monitor:portfolio:syncedAt";
+
+function getSyncedAt(): number {
+  try {
+    return Number(localStorage.getItem(SYNCED_AT_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setSyncedAt(v: number) {
+  try {
+    localStorage.setItem(SYNCED_AT_KEY, String(v));
+  } catch {
+    /* 存不了就算了，退化为本地优先 */
+  }
+}
+
+// 模块级防抖计时器：多个 usePortfolio 实例共享，避免重复写盘
+let serverSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pushPortfolioToServer(positions: Position[]): void {
+  if (typeof window === "undefined") return;
+  if (serverSyncTimer) clearTimeout(serverSyncTimer);
+  serverSyncTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(PORTFOLIO_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: positions }),
+      });
+      const json = await res.json();
+      // 记下服务端版本，下次加载据此判断它有没有被别人（银河同步）改过
+      if (json?.success && json.updatedAt) setSyncedAt(Number(json.updatedAt));
+    } catch {
+      // 服务端不可用不影响本地使用；不更新 syncedAt，下次变更会再试
+    }
+  }, 800);
+}
+
+async function syncWithServer(
+  local: Position[],
+  setPositions: (p: Position[]) => void
+): Promise<void> {
   try {
     const res = await fetch(PORTFOLIO_ENDPOINT);
     if (!res.ok) return;
     const json = await res.json();
     const list = Array.isArray(json?.data) ? json.data : [];
-    if (!list.length) return;
-    // 竞态保护：等待期间用户已手动添加持仓 → 放弃回灌
-    if (localStorage.getItem(STORAGE_KEY)) return;
+    if (!list.length) return;               // 服务端为空不覆盖本地
+    const serverAt = Number(json?.updatedAt) || 0;
+
+    // 竞态保护：等待期间用户已改动本地 → 放弃采用服务端
+    const localNow = loadPositions();
+    if (local.length > 0 && localNow.length !== local.length) return;
+
+    const localEmpty = local.length === 0;
+    // 服务端被别人更新过（银河同步脚本写文件 → mtime 变新）；留 1 秒容差
+    const serverNewer = serverAt > 0 && serverAt > getSyncedAt() + 1000;
+
+    if (!localEmpty && !serverNewer) return;  // 本地优先
+
     const cleaned = normalizePositions(list);
     if (!cleaned.length) return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
+    setSyncedAt(serverAt);
     setPositions(cleaned);
   } catch {
     // 服务端不可用时静默，不影响本地使用
@@ -93,17 +153,18 @@ export function usePortfolio(externalMap?: Map<string, StockData>) {
     restoredRef.current = true;
     if (typeof window === "undefined") return;
     const loaded = loadPositions();
-    if (loaded.length > 0) {
-      setPositions(loaded);
-    } else if (!localStorage.getItem(STORAGE_KEY)) {
-      restoreFromServer(setPositions);
-    }
+    if (loaded.length > 0) setPositions(loaded);
+    // 无论本地有没有都跟服务端比一次版本：
+    //   本地空 → 采用服务端；服务端被外部更新 → 采用服务端；否则本地优先
+    syncWithServer(loaded, setPositions);
   }, []);
 
   const persist = useCallback((fn: (prev: Position[]) => Position[]) => {
     setPositions((prev) => {
       const next = fn(prev);
       savePositions(next);
+      // 本地为主，但同步一份到服务端 —— 清缓存/换设备靠它恢复
+      pushPortfolioToServer(next);
       return next;
     });
   }, []);

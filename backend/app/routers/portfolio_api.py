@@ -18,24 +18,44 @@ router = APIRouter()
 
 @router.get("/portfolio")
 def get_portfolio():
-    """读取持仓（json 为权威）"""
-    return {"success": True, "data": store.read_portfolio()}
+    """读取持仓（json 为权威）
+
+    updatedAt = portfolio.json 的 mtime（毫秒）。前端拿它跟本地记录的
+    「已同步版本」比：服务端更新（银河同步脚本直接写文件）时以服务端为准，
+    否则本地优先 —— 没有这个字段，前端旧数据一保存就会覆盖掉刚同步进来的持仓。
+    """
+    data = store.read_portfolio()
+    updated_at = 0
+    try:
+        updated_at = int(store.PORTFOLIO_FILE.stat().st_mtime * 1000)
+    except Exception:
+        pass
+    return {"success": True, "data": data, "updatedAt": updated_at}
 
 
 @router.post("/portfolio")
 async def put_portfolio(request: Request):
     """整体覆盖持仓（对应 Next 的 POST /api/portfolio，不做任何字段加工）"""
     try:
-        positions = await request.json()
+        payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    # 兼容两种 body：裸数组（老调用）与 {data:[...]}（前端 usePortfolio 用这个）。
+    # 不兼容的后果是前端保存持仓一直静默 400，服务端永远停在旧数据。
+    positions = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(positions, list):
         raise HTTPException(status_code=400, detail="data 必须是数组")
     try:
         store.write_portfolio(positions)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"写入持仓文件失败: {exc}")
-    return {"success": True, "message": "持仓数据已更新"}
+    updated_at = 0
+    try:
+        updated_at = int(store.PORTFOLIO_FILE.stat().st_mtime * 1000)
+    except Exception:
+        pass
+    return {"success": True, "message": "持仓数据已更新",
+            "count": len(positions), "updatedAt": updated_at}
 
 
 @router.post("/portfolio/sync")
