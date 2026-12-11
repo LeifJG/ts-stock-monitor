@@ -39,6 +39,7 @@ import DividendCalendar from "@/components/DividendCalendar";
 import GridTradingPanel from "@/components/GridTradingPanel";
 import CashBondPanel from "@/components/CashBondPanel";
 import InvestmentCalendar from "@/components/InvestmentCalendar";
+import BuyChecklist from "@/components/BuyChecklist";
 import SideNav from "@/components/SideNav";
 import DataManager from "@/components/DataManager";
 import DailyReport from "@/components/DailyReport";
@@ -66,6 +67,8 @@ export default function Home() {
   const [showGrid, setShowGrid] = useLocalStorage("ts-stock-monitor:showGrid", false);
   const [showCashBond, setShowCashBond] = useLocalStorage("ts-stock-monitor:showCashBond", false);
   const [showInvest, setShowInvest] = useLocalStorage("ts-stock-monitor:showInvest", false);
+  // 买入前自查：长线买入前的清单式拦截
+  const [showBuyCheck, setShowBuyCheck] = useLocalStorage("ts-stock-monitor:showBuyCheck", false);
   const [showReport, setShowReport] = useLocalStorage("ts-stock-monitor:showReport", false);
   const [showNotes, setShowNotes] = useState(false);
   const [screenerFilters, setScreenerFilters] = useState<ScreenerFilters>(DEFAULT_FILTERS);
@@ -299,6 +302,13 @@ export default function Home() {
         </section>
       )}
 
+      {/* ═══ 买入前自查 ═══ */}
+      {showBuyCheck && (
+        <section style={{ marginBottom: 16 }}>
+          <BuyChecklist />
+        </section>
+      )}
+
       {/* ═══ 收盘日报（弹窗）═══ */}
       <DailyReport open={showReport} onClose={() => setShowReport(false)} />
 
@@ -410,6 +420,7 @@ export default function Home() {
             {
               title: "组合",
               items: [
+                { key: "buycheck", label: "买入自查", icon: "🧾", active: showBuyCheck, onToggle: () => setShowBuyCheck(!showBuyCheck) },
                 { key: "portfolio", label: "持仓管理", icon: "📋", active: showPortfolio, onToggle: () => setShowPortfolio(!showPortfolio) },
                 { key: "industry", label: "行业分散度", icon: "🥧", active: showIndustry, onToggle: () => setShowIndustry(!showIndustry) },
                 { key: "cashbond", label: "现金与股债比", icon: "💰", active: showCashBond, onToggle: () => setShowCashBond(!showCashBond) },
@@ -436,7 +447,7 @@ export default function Home() {
           viewMode={viewMode}
           onViewModeChange={setViewMode}
           onSyncClick={() => setShowPortfolio(true)}
-          activeCount={[showPortfolio, showIndustry, showCashBond, showInvest, showGrid, showCalendar, showCalculator, showAlertPanel].filter(Boolean).length}
+          activeCount={[showBuyCheck, showPortfolio, showIndustry, showCashBond, showInvest, showGrid, showCalendar, showCalculator, showAlertPanel].filter(Boolean).length}
           onCollapseAll={() => {
             setShowPortfolio(false); setShowIndustry(false); setShowCashBond(false);
             setShowInvest(false); setShowGrid(false); setShowCalendar(false);
