@@ -13,13 +13,18 @@ set -u
 cd /home/lijg/ts-stock-monitor || exit 1
 mkdir -p cache
 
+# 同 watchlist_alert.sh：systemd 的 PATH 不含 ~/.local/bin，
+# 写裸 `hermes` 会 command not found，而错误被吞成「iLink 会话过期」。
+HERMES_BIN="${HERMES_BIN:-$(command -v hermes 2>/dev/null || echo /home/lijg/.local/bin/hermes)}"
+
 OUT=$(.venv/bin/python3 scripts/invest_reminder.py 2>>cache/invest_reminder.err)
 
 if [ -n "${OUT}" ]; then
   printf "%s" "${OUT}" > /tmp/invest_reminder.txt
-  if ! hermes send -t weixin -f /tmp/invest_reminder.txt; then
-    # iLink 会话过期时主动推送会失败（协议限制：需用户先发消息激活）
-    echo "$(date +%F_%T) 推送失败(多为 iLink 会话过期，等用户发消息即可恢复)" >> cache/invest_reminder.err
+  if SEND_OUT=$("${HERMES_BIN}" send -t weixin -f /tmp/invest_reminder.txt 2>&1); then
+    echo "$(date +%F_%T) 已推送 | ${SEND_OUT}" >> cache/invest_reminder.log
+  else
+    echo "$(date +%F_%T) 推送失败 | ${SEND_OUT}" >> cache/invest_reminder.err
   fi
 fi
 

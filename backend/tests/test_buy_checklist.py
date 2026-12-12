@@ -392,6 +392,122 @@ def test_watchlist_missing_price_goes_to_errors(monkeypatch, fake_market):
     assert r["errors"], "行情缺失要报错，不能静默算成 0"
 
 
+# ── K. 待买池推送提醒（只在状态变化时推）──────────────
+#
+# 提醒的价值在「变化」，不在「重复」。这些测试锁定的就是这条：
+# 状态没变必须完全静默，否则每天推一条同样的「可买」，两天后被无视。
+
+@pytest.fixture()
+def alert_env(monkeypatch, tmp_path):
+    """把 scan_watchlist 和状态文件都换成可控的"""
+    import importlib.util as _iu
+
+    spec2 = _iu.spec_from_file_location("watchlist_alert", ROOT / "scripts" / "watchlist_alert.py")
+    wa = _iu.module_from_spec(spec2)
+    spec2.loader.exec_module(wa)
+
+    monkeypatch.setattr(wa, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(wa, "STATE_FILE", tmp_path / "watchlist_state.json")
+
+    box = {"rows": []}
+
+    def fake_scan():
+        return {"success": True, "count": len(box["rows"]), "rows": box["rows"], "errors": []}
+
+    monkeypatch.setattr(wa, "scan_watchlist", fake_scan)
+
+    def set_rows(rows):
+        box["rows"] = rows
+
+    def set_state(state):
+        import json as _json
+        (tmp_path / "watchlist_state.json").write_text(_json.dumps(state), encoding="utf-8")
+
+    def read_state():
+        import json as _json
+        return _json.loads((tmp_path / "watchlist_state.json").read_text(encoding="utf-8"))
+
+    return wa, set_rows, set_state, read_state
+
+
+def row(code="888001", level="candidate", name="虚构A", reason="分位 20%"):
+    return {"code": code, "name": name, "price": 10.0, "pct": 20.0,
+            "divYield": 5.0, "quality": "窄护城河", "rating": "narrow",
+            "level": level, "reason": reason}
+
+
+def test_alert_first_run_is_silent(alert_env, capsys, monkeypatch):
+    """首次只建基线，不推 —— 避免把日报里已出现的内容再轰一遍"""
+    wa, set_rows, set_state, read_state = alert_env
+    set_rows([row()])
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    out = capsys.readouterr().out
+    assert out.strip() == "", "首次运行不应输出推送内容"
+    assert read_state()["888001"]["level"] == "candidate", "但基线必须落地"
+
+
+def test_alert_entering_candidate_pushes(alert_env, capsys, monkeypatch):
+    wa, set_rows, set_state, _ = alert_env
+    set_rows([row(level="candidate")])
+    set_state({"888001": {"level": "watch", "date": "2026-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    out = capsys.readouterr().out
+    assert "进入可买区间" in out
+    assert "888001" in out
+
+
+def test_alert_leaving_candidate_pushes(alert_env, capsys, monkeypatch):
+    """从可买区间掉出也要推 —— 用户可能正在犹豫，标的恶化了必须知道"""
+    wa, set_rows, set_state, _ = alert_env
+    set_rows([row(level="avoid", reason="质量差")])
+    set_state({"888001": {"level": "candidate", "date": "2026-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    out = capsys.readouterr().out
+    assert "已离开可买区间" in out
+    assert "质量差" in out
+
+
+def test_alert_no_change_is_silent(alert_env, capsys, monkeypatch):
+    """状态没变必须一个字都不输出，shell 才不会推送"""
+    wa, set_rows, set_state, _ = alert_env
+    set_rows([row(level="candidate")])
+    set_state({"888001": {"level": "candidate", "date": "2026-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_alert_watch_to_watch_silent(alert_env, capsys, monkeypatch):
+    """非 candidate 之间的变化（偏贵→有硬伤）不推，避免噪音"""
+    wa, set_rows, set_state, _ = alert_env
+    set_rows([row(level="avoid")])
+    set_state({"888001": {"level": "watch", "date": "2026-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_alert_dry_does_not_write_state(alert_env, monkeypatch):
+    wa, set_rows, set_state, read_state = alert_env
+    set_rows([row(level="avoid")])
+    set_state({"888001": {"level": "candidate", "date": "2026-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["x", "--dry"])
+    wa.main()
+    assert read_state()["888001"]["level"] == "candidate", "--dry 不应改状态文件"
+
+
+def test_alert_empty_watchlist_silent(alert_env, capsys, monkeypatch):
+    wa, set_rows, set_state, _ = alert_env
+    set_rows([])
+    set_state({"888001": {"level": "candidate"}})
+    monkeypatch.setattr(sys, "argv", ["x"])
+    wa.main()
+    assert capsys.readouterr().out.strip() == ""
+
+
 def test_stop_condition_valuation_target_is_concrete():
     """写具体目标分位，不写「现价+10pp」这种要用户自己算的表达式"""
     conds = bc.build_stop_conditions(adv(valuationPct=20.0), [], {})
