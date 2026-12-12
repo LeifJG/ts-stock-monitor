@@ -390,6 +390,55 @@ export async function generateDailyReport(force = false): Promise<{ content: str
     lines.push("");
   }
 
+  // 🧾 买入自查（待买池）—— 只做筛选，结论留给人工跑完整清单
+  // 为什么要单独一段：持仓段讲的是「已买的怎么办」，这段讲的是
+  // 「想买的到没到位置」，两件事的触发条件和心理状态完全不同。
+  // 语气必须克制：分位低 ≠ 该买，否则日报会变成荐股。
+  try {
+    const buyRaw = runPythonScript("buy_checklist.py", ["--watchlist"], { timeout: 180000 });
+    const startIdx = buyRaw.indexOf("{");
+    const buyData = startIdx >= 0 ? JSON.parse(buyRaw.slice(startIdx)) : null;
+    const rows: any[] = buyData?.rows ?? [];
+    if (rows.length > 0) {
+      lines.push("─── 🧾 买入自查（待买池）───");
+      lines.push("");
+      lines.push("| 标的 | 估值分位 | 股息率(TTM) | 质量 | 判断 |");
+      lines.push("|:---|:---:|:---:|:---:|:---|");
+      const LEVEL_ICON: Record<string, string> = {
+        candidate: "🟢 进入可买区间",
+        watch: "🟡 偏贵，等回落",
+        avoid: "🔴 有硬伤",
+        unknown: "❓ 无分位数据",
+      };
+      for (const r of rows) {
+        const pctTxt = r.pct == null ? "—" : `${Number(r.pct).toFixed(0)}%`;
+        const dyTxt = r.divYield == null ? "—" : `${Number(r.divYield).toFixed(2)}%`;
+        const icon = LEVEL_ICON[r.level] ?? r.level;
+        lines.push(`| ${r.name} ${r.code} | ${pctTxt} | ${dyTxt} | ${r.quality ?? "—"} | ${icon} |`);
+      }
+      lines.push("");
+      const candidates = rows.filter((r) => r.level === "candidate");
+      if (candidates.length > 0) {
+        lines.push(`- 值得进一步看的：${candidates.map((r) => `${r.name}（${r.reason}）`).join("；")}`);
+      }
+      // 这一句是这段的灵魂：日报只筛不判
+      lines.push(`- 以上只是筛选：分位低 ≠ 该买。点进「买入自查」跑完整清单（估值/质量/财务/周期/情绪自检）再决定`);
+      if (buyData?.errors?.length) {
+        lines.push(`- ⚠️ 取数失败：${buyData.errors.join("；")}`);
+      }
+      lines.push("");
+      lines.push("---");
+      lines.push("");
+    }
+  } catch (e: any) {
+    lines.push("─── 🧾 买入自查（待买池）───");
+    lines.push("");
+    lines.push(`⚠️ 待买池检查失败：${e?.message ?? e}（其余段落不受影响）`);
+    lines.push("");
+    lines.push("---");
+    lines.push("");
+  }
+
   // 📡 市场温度表
   if (indices.length > 0) {
     lines.push("─── 📡 市场温度表 ───" + (asOf ? `（数据日期 ${asOf}）` : ""));

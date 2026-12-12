@@ -591,6 +591,110 @@ def judge(checks: list[dict]) -> dict:
     }
 
 
+# ============================================================
+# 日报模式：扫观察池，只跑自动项
+# ============================================================
+# 为什么不能直接用完整自查：日报是自动跑的，没人当场回答
+# 「跌20%会怎样」「能说出几个对手」。所以这里只输出
+# 「值得进一步自查的候选」，结论仍然要点进去人工跑一次。
+#
+# 这一点必须写清楚，否则日报会把「分位低」包装成「该买了」。
+
+def quick_check(code: str) -> dict | None:
+    """单只快速自查（只跑自动可判定的项），失败返回 None 不抛异常"""
+    quotes = fetch_tencent_quotes([code]) or {}
+    quote = quotes.get(code) or {}
+    price = quote.get("price")
+    if not price:
+        return None
+
+    val = (load_valuation_cache() or {}).get(code) or {}
+    try:
+        _, fin, div = ensure_stock_data(code)
+    except Exception:
+        fin, div = None, None
+
+    sim = {"stockCode": code, "stockName": quote.get("name", code),
+           "shares": 1, "buyPrice": price, "dividends": []}
+    try:
+        adv = analyze_position(sim, quote, val) or {}
+    except Exception:
+        return None
+
+    name = adv.get("stockName") or quote.get("name", code)
+    pct = adv.get("valuationPct")
+    dps = (div or {}).get("dividend_per_share")
+    dy_ttm = (dps / price * 100) if (dps and price) else None
+    rating = (adv.get("quality") or {}).get("rating")
+    rating_label = (adv.get("quality") or {}).get("ratingLabel")
+
+    debt = (fin or {}).get("debtRatio")
+    ocf = (fin or {}).get("ocfToNetProfit")
+    exempt = any(k in (name or "") for k in SECTOR_DEBT_EXEMPT)
+
+    # 硬否决项（与完整自查同阈值，只有这些能拦）
+    fails = []
+    if pct is not None and pct >= THRESHOLDS["valuation"]["fail_above"]:
+        fails.append(f"分位 {pct:.0f}% 偏高")
+    if rating == "poor":
+        fails.append("质量差")
+    if debt is not None and not exempt and debt > THRESHOLDS["financial"]["debt_fail_above"]:
+        fails.append(f"负债 {debt:.0f}%")
+    if ocf is not None and ocf < THRESHOLDS["financial"]["ocf_fail_below"]:
+        fails.append("现金流差")
+
+    if fails:
+        level, reason = "avoid", "、".join(fails)
+    elif pct is None:
+        level, reason = "unknown", "无估值分位，无法判断贵贱"
+    elif pct < THRESHOLDS["valuation"]["pass_below"]:
+        level = "candidate"
+        bits = [f"分位 {pct:.0f}%"]
+        if dy_ttm is not None:
+            bits.append(f"股息 {dy_ttm:.2f}%")
+        if rating_label:
+            bits.append(rating_label)
+        reason = "，".join(bits)
+    else:
+        level = "watch"
+        reason = f"分位 {pct:.0f}%（{adv.get('valuationWindow') or ''}），偏贵区间，等回落"
+
+    return {
+        "code": code, "name": name, "price": price,
+        "pct": round(pct, 1) if pct is not None else None,
+        "divYield": round(dy_ttm, 2) if dy_ttm is not None else None,
+        "quality": rating_label, "rating": rating,
+        "level": level, "reason": reason,
+    }
+
+
+def scan_watchlist() -> dict:
+    """扫 data/watchlist.json 里的待买池"""
+    watch = load_json(DATA_DIR / "watchlist.json", {})
+    codes = []
+    for c in (watch.get("codes") or []):
+        c = str(c).strip()
+        if c and c not in codes:
+            codes.append(c)
+
+    rows, errors = [], []
+    # 限 8 只：日报要短，且每只都可能触发抓数据
+    for code in codes[:8]:
+        try:
+            row = quick_check(code)
+            if row:
+                rows.append(row)
+            else:
+                errors.append(f"{code} 行情缺失")
+        except Exception as exc:
+            errors.append(f"{code}: {exc}")
+
+    order = {"candidate": 0, "watch": 1, "unknown": 2, "avoid": 3}
+    rows.sort(key=lambda r: order.get(r["level"], 9))
+    return {"success": True, "count": len(rows), "rows": rows, "errors": errors,
+            "note": watch.get("_说明", "")}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--code", help="股票代码")
@@ -599,7 +703,13 @@ def main():
     ap.add_argument("--reason", default="", help="买入理由（必填，≥15 字且含风险）")
     ap.add_argument("--answers", default="{}", help='自检回答 JSON: {"drop20":"add|hold|panic|unknown","competitors":3}')
     ap.add_argument("--check", action="store_true", help="自检")
+    ap.add_argument("--watchlist", action="store_true",
+                    help="日报模式：扫 data/watchlist.json 待买池，只跑自动项")
     args = ap.parse_args()
+
+    if args.watchlist:
+        print(json.dumps(scan_watchlist(), ensure_ascii=False, indent=2))
+        return
 
     if args.check:
         print(json.dumps({

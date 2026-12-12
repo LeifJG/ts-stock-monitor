@@ -258,6 +258,140 @@ def test_stop_condition_uses_ttm_not_estimate():
     assert "5.0%" in joined or "3.0%" in joined   # 5% × 0.6 = 3.0%
 
 
+# ── J. 日报模式（待买池扫描）────────────────────────────
+#
+# 日报是自动跑的，没人当场回答「跌20%会怎样」，所以这里只跑自动项，
+# 输出的是「值得进一步自查的候选」。测试锁定的是等级判定与排序，
+# 不是取数（取数走 monkeypatch）。
+
+@pytest.fixture()
+def fake_market(monkeypatch, tmp_path):
+    """把行情/分析/补抓全部替换掉，只测判定逻辑"""
+    monkeypatch.setattr(bc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(bc, "ensure_stock_data", lambda code: (None, None, None))
+    monkeypatch.setattr(bc, "load_valuation_cache", lambda: {})
+    monkeypatch.setattr(bc, "fetch_tencent_quotes",
+                        lambda codes: {c: {"name": f"虚构{c}", "price": 10.0} for c in codes})
+
+    state = {"pct": 20.0, "rating": "narrow", "debt": 20.0, "ocf": 1.2}
+
+    def fake_analyze(pos, quote, val=None):
+        return {
+            "stockCode": pos["stockCode"],
+            "stockName": quote.get("name"),
+            "currentPrice": quote.get("price"),
+            "valuationPct": state["pct"],
+            "valuationWindow": "10年",
+            "quality": {"rating": state["rating"], "ratingLabel": "窄护城河"},
+        }
+
+    monkeypatch.setattr(bc, "analyze_position", fake_analyze)
+
+    import json as _json
+    (tmp_path / "watchlist.json").write_text(_json.dumps({"codes": []}), encoding="utf-8")
+
+    def set_watch(codes):
+        (tmp_path / "watchlist.json").write_text(_json.dumps({"codes": codes}), encoding="utf-8")
+
+    return state, set_watch
+
+
+def test_watchlist_low_percentile_is_candidate(fake_market):
+    state, set_watch = fake_market
+    state["pct"] = 20.0
+    state["rating"] = "narrow"
+    set_watch(["888001"])
+    r = bc.scan_watchlist()
+    assert r["count"] == 1
+    assert r["rows"][0]["level"] == "candidate"
+
+
+def test_watchlist_mid_percentile_is_watch(fake_market):
+    state, set_watch = fake_market
+    state["pct"] = 60.0
+    set_watch(["888002"])
+    r = bc.scan_watchlist()
+    assert r["rows"][0]["level"] == "watch"
+
+
+def test_watchlist_high_percentile_is_avoid(fake_market):
+    state, set_watch = fake_market
+    state["pct"] = 80.0
+    set_watch(["888003"])
+    r = bc.scan_watchlist()
+    assert r["rows"][0]["level"] == "avoid"
+
+
+def test_watchlist_poor_quality_is_avoid(fake_market):
+    state, set_watch = fake_market
+    state["pct"] = 20.0
+    state["rating"] = "poor"
+    set_watch(["888004"])
+    r = bc.scan_watchlist()
+    assert r["rows"][0]["level"] == "avoid"
+    assert "质量" in r["rows"][0]["reason"]
+
+
+def test_watchlist_no_percentile_is_unknown(fake_market):
+    state, set_watch = fake_market
+    state["pct"] = None
+    set_watch(["888005"])
+    r = bc.scan_watchlist()
+    assert r["rows"][0]["level"] == "unknown"
+
+
+def test_watchlist_sorted_candidates_first(fake_market):
+    """candidate 必须排在 watch/avoid 前面，否则日报第一条就是不能买的"""
+    state, set_watch = fake_market
+    set_watch(["888001", "888002", "888003"])
+    # quick_check 对每只调用同一 state，这里改用按代码返回不同分位
+    orig = bc.analyze_position
+    pcts = {"888001": 80.0, "888002": 60.0, "888003": 20.0}
+
+    def by_code(pos, quote, val=None):
+        state["pct"] = pcts[pos["stockCode"]]
+        return orig(pos, quote, val)
+    bc.analyze_position = by_code
+    try:
+        r = bc.scan_watchlist()
+        levels = [x["level"] for x in r["rows"]]
+        assert levels[0] == "candidate", levels
+    finally:
+        bc.analyze_position = orig
+
+
+def test_watchlist_dedupes_codes(fake_market):
+    _, set_watch = fake_market
+    set_watch(["888001", "888001", " 888001 "])
+    r = bc.scan_watchlist()
+    assert r["count"] == 1
+
+
+def test_watchlist_caps_at_eight(fake_market):
+    """日报要短，且每只都可能触发抓数据 —— 上限 8 只"""
+    _, set_watch = fake_market
+    set_watch([f"8880{i:02d}" for i in range(1, 15)])
+    r = bc.scan_watchlist()
+    assert r["count"] <= 8
+
+
+def test_watchlist_empty_file(fake_market):
+    _, set_watch = fake_market
+    set_watch([])
+    r = bc.scan_watchlist()
+    assert r["count"] == 0
+    assert r["rows"] == []
+
+
+def test_watchlist_missing_price_goes_to_errors(monkeypatch, fake_market):
+    state, set_watch = fake_market
+    monkeypatch.setattr(bc, "fetch_tencent_quotes", lambda codes: {})
+    set_watch(["888001"])
+    r = bc.scan_watchlist()
+    assert r["count"] == 0
+    assert r["errors"], "行情缺失要报错，不能静默算成 0"
+
+
 def test_stop_condition_valuation_target_is_concrete():
     """写具体目标分位，不写「现价+10pp」这种要用户自己算的表达式"""
     conds = bc.build_stop_conditions(adv(valuationPct=20.0), [], {})
